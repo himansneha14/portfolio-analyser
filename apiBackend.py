@@ -19,6 +19,7 @@ from pypfopt import EfficientFrontier, expected_returns, risk_models
 from chatBot import router as chatbot_router
 from bonds import router as bonds_router
 from india import router as india_router
+from analytics import router as analytics_router
 
 
 class TradeOrderRequest(BaseModel):
@@ -48,6 +49,9 @@ app.add_middleware(
 
 app.include_router(chatbot_router)
 app.include_router(bonds_router)
+app.include_router(india_router)
+
+app.include_router(analytics_router)
 
 # Always lock watchlist.json and tr_portfolio.json to the exact same folder as apiBackend.py
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
