@@ -15,6 +15,7 @@ import {
     CartesianGrid,
 } from "recharts";
 import AnalystChat from "./analystChat.jsx";
+import RiskAnalytics from "./RiskAnalytics.jsx";
 import "./appInterface.css";
 
 const API = "http://localhost:8000/api";
@@ -834,6 +835,9 @@ export default function App() {
                                     </div>
                                 )}
                             </div>
+
+                            {/* RISK ANALYTICS, BENCHMARK (BASE 100) & EXPOSURE DONUTS */}
+                            <RiskAnalytics/>
                         </>
                     )}
                 </section>
