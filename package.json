@@ -4,10 +4,10 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "concurrently -k -n API,PE -c cyan,yellow \"npm run api\" \"vite jarvis-hud\"",
+    "dev": "concurrently -k -n API,PE -c cyan,yellow \"npm run api\" \"cd jarvis-hud && npx vite\"",
     "api": "'/Users/raghavendrahimanshu/PycharmProjects/PythonProject/.venv/bin/uvicorn' apiBackend:app --reload --port 8000",
-    "build": "vite build jarvis-hud",
-    "preview": "vite preview jarvis-hud"
+    "build": "cd jarvis-hud && npx vite build",
+    "preview": "cd jarvis-hud && npx vite preview"
   },
   "dependencies": {
     "react": "^18.3.1",
