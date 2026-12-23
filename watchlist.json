@@ -1,0 +1,23 @@
+{
+  "MACRO_INDIA": {
+    "name": "India Financial Markets",
+    "region": "India",
+    "ddgs_region": "in-en",
+    "keywords": [
+      "india",
+      "economy",
+      "stock market",
+      "central bank"
+    ],
+    "is_macro_only": true,
+    "category": "Watchlist"
+  },
+  "INCRDFIN.NS": {
+    "name": "INCRED HOLDINGS LIMITED",
+    "region": "India",
+    "keywords": [
+      "incred"
+    ],
+    "category": "Watchlist"
+  }
+}
