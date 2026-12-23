@@ -16,6 +16,7 @@ import {
 } from "recharts";
 import AnalystChat from "./analystChat.jsx";
 import RiskAnalytics from "./RiskAnalytics.jsx";
+import ForecasterBacktest from "./ForecasterBacktest.jsx";
 import "./appInterface.css";
 
 const API = "http://localhost:8000/api";
@@ -68,9 +69,11 @@ export default function App() {
     const [chartData, setChartData] = useState([]);
     const [chartLoading, setChartLoading] = useState(false);
 
-    // Portfolio Overview & Optimizer State
+    // Portfolio Overview, History, Alerts & Optimizer State
     const [portfolioOverview, setPortfolioOverview] = useState(null);
     const [portfolioLoading, setPortfolioLoading] = useState(false);
+    const [portfolioHistory, setPortfolioHistory] = useState([]);
+    const [alerts, setAlerts] = useState([]);
     const [analysis, setAnalysis] = useState(null);
     const [scanSuggestions, setScanSuggestions] = useState(null);
     const [optBusy, setOptBusy] = useState(false);
@@ -98,6 +101,11 @@ export default function App() {
         fetch(`${API}/markets`)
             .then((r) => r.json())
             .then((data) => setMarkets(data.markets || {}));
+
+        fetch(`${API}/alerts`)
+            .then((r) => r.json())
+            .then((data) => setAlerts(data.alerts || []))
+            .catch(() => {});
     }, []);
 
     useEffect(() => {
@@ -126,6 +134,11 @@ export default function App() {
         };
 
         loadPortfolio(true); // immediate fetch when opening the tab
+        fetch(`${API}/portfolio/history`)
+            .then((r) => r.json())
+            .then((data) => setPortfolioHistory(data.snapshots || []))
+            .catch(() => {});
+
         const timer = setInterval(() => loadPortfolio(false), 30000); // auto-refresh every 30s
         return () => clearInterval(timer);
     }, [activeTab]);
@@ -314,6 +327,19 @@ export default function App() {
                         onClick={() => setActiveTab("portfolio")}
                     >
                         PORTFOLIO
+                        {alerts.length > 0 && (
+                            <span style={{
+                                marginLeft: "6px",
+                                padding: "1px 6px",
+                                fontSize: "0.7rem",
+                                borderRadius: "10px",
+                                background: "rgba(201, 169, 110, 0.2)",
+                                color: "#c9a96e",
+                                border: "1px solid rgba(201, 169, 110, 0.5)",
+                            }}>
+                                {alerts.length}
+                            </span>
+                        )}
                     </button>
                     <button
                         role="tab"
@@ -603,6 +629,29 @@ export default function App() {
                         <h2 className="section-heading">PORTFOLIO ALLOCATION &amp; PERFORMANCE</h2>
                     </div>
 
+                    {alerts.length > 0 && (
+                        <div
+                            style={{
+                                marginBottom: "18px",
+                                padding: "12px 16px",
+                                borderRadius: "6px",
+                                background: "rgba(201, 169, 110, 0.08)",
+                                border: "1px solid rgba(201, 169, 110, 0.35)",
+                            }}
+                        >
+                            <div className="market-name" style={{marginBottom: "6px", color: "#c9a96e"}}>
+                                ACTIVE ALERTS ({alerts.length})
+                            </div>
+                            <div style={{display: "flex", flexWrap: "wrap", gap: "10px", fontSize: "0.82rem"}}>
+                                {alerts.map((a, i) => (
+                                    <span key={`${a.ticker}-${i}`} className={a.severity === "high" ? "down" : ""}>
+                                        <strong>{a.ticker}</strong>: {a.message}
+                                    </span>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+
                     {portfolioLoading ? (
                         <p className="muted">Loading Trade Republic portfolio data...</p>
                     ) : !portfolioOverview || portfolioOverview.holdings.length === 0 ? (
@@ -637,6 +686,32 @@ export default function App() {
                                     </div>
                                 </div>
                             </div>
+
+                            {portfolioHistory.length > 0 && (
+                                <div style={{width: "100%", height: "220px", marginBottom: "28px"}}>
+                                    <h3 className="panel-label" style={{marginBottom: "8px"}}>
+                                        DAILY NET-WORTH SNAPSHOTS (EUR)
+                                    </h3>
+                                    <ResponsiveContainer width="100%" height="100%">
+                                        <AreaChart data={portfolioHistory}>
+                                            <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)"/>
+                                            <XAxis dataKey="date" stroke="#667085" tick={{fontSize: 11}}/>
+                                            <YAxis domain={["auto", "auto"]} stroke="#667085" tick={{fontSize: 11}}/>
+                                            <Tooltip
+                                                formatter={(val) => [`${Number(val).toLocaleString("de-DE", {minimumFractionDigits: 2})} EUR`, "Net Worth"]}
+                                                contentStyle={TOOLTIP_STYLE}
+                                            />
+                                            <Area
+                                                type="monotone"
+                                                dataKey="total_value_eur"
+                                                stroke="#c9a96e"
+                                                strokeWidth={2}
+                                                fill="rgba(201, 169, 110, 0.14)"
+                                            />
+                                        </AreaChart>
+                                    </ResponsiveContainer>
+                                </div>
+                            )}
 
                             <div style={{width: "100%", height: "380px", marginBottom: "28px"}}>
                                 <ResponsiveContainer width="100%" height="100%">
@@ -1032,6 +1107,8 @@ export default function App() {
                                     </div>
                                 ))}
                             </div>
+
+                            <ForecasterBacktest backtest={fcData.backtest}/>
 
                             <p className="muted" style={{fontSize: "0.75rem", marginTop: "14px"}}>
                                 Note: ML signals are probabilistic research tools based on historical technical
