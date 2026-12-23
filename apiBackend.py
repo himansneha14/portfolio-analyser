@@ -2,6 +2,8 @@ import json
 import os
 import csv
 import re
+import sqlite3
+from datetime import datetime
 from typing import Optional
 from urllib.parse import quote_plus
 import numpy as np
@@ -52,10 +54,11 @@ app.include_router(bonds_router)
 app.include_router(india_router)
 app.include_router(analytics_router)
 
-# Always lock watchlist.json and tr_portfolio.json to the exact same folder as apiBackend.py
+# Always lock files to the exact same folder as apiBackend.py
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WATCHLIST_FILE = os.path.join(BASE_DIR, "watchlist.json")
 TR_PORTFOLIO_FILE = os.path.join(BASE_DIR, "tr_portfolio.json")
+SNAPSHOT_DB_FILE = os.path.join(BASE_DIR, "portfolio_history.db")
 
 DEFAULT_PORTFOLIO = {
     "SAP.DE": {"name": "SAP SE", "region": "Germany", "keywords": ["sap", "software"], "category": "Portfolio"},
@@ -77,22 +80,18 @@ MAJOR_MARKETS = {
 }
 
 MARKET_UNIVERSE = {
-    # Broad & Defensive ETFs / Commodities / Bonds
     "VWCE.DE": "Vanguard FTSE All-World",
     "EUNL.DE": "iShares Core MSCI World",
     "SGLD.L": "Invesco Physical Gold",
     "AGGH.DE": "iShares Core Global Aggregate Bond",
-    # Tech & Semis
     "MSFT": "Microsoft",
     "AVGO": "Broadcom",
     "ASML.AS": "ASML Holding",
-    # Healthcare & Consumer Staples (low tech correlation)
     "LLY": "Eli Lilly",
     "NVO": "Novo Nordisk",
     "JNJ": "Johnson & Johnson",
     "KO": "Coca-Cola",
     "PG": "Procter & Gamble",
-    # Financials / Industrials / Energy
     "BRK-B": "Berkshire Hathaway",
     "JPM": "JPMorgan Chase",
     "ALV.DE": "Allianz SE",
@@ -128,33 +127,63 @@ SUFFIX_TO_COUNTRY = {
 }
 
 ISIN_TO_TICKER = {
-    "US0378331005": "AAPL",      # Apple
-    "US84615Q1031": "SPCX",      # SpaceX (if tracked)
-    "US8740391003": "TSM",       # TSMC (ADR)
-    "US02079K3059": "GOOGL",     # Alphabet (A)
-    "IE00B3WJKG14": "IITU.L",    # S&P 500 Information Tech USD (Acc)
-    "US67066G1040": "NVDA",      # NVIDIA
-    "IE000I8KRLL9": "SEMI.AS",   # MSCI Global Semiconductors USD (Acc)
-    # Private Equity / unlisted LU funds stay on TR fallback prices
+    "US0378331005": "AAPL",
+    "US84615Q1031": "SPCX",
+    "US8740391003": "TSM",
+    "US02079K3059": "GOOGL",
+    "IE00B3WJKG14": "IITU.L",
+    "US67066G1040": "NVDA",
+    "IE000I8KRLL9": "SEMI.AS",
 }
 
 ISIN_REGEX = re.compile(r"^[A-Z]{2}[A-Z0-9]{10}$")
 
 
+# ---------------------------------------------------------------------------
+# SQLite Daily Snapshot Persistence
+# ---------------------------------------------------------------------------
+def init_snapshot_db():
+    with sqlite3.connect(SNAPSHOT_DB_FILE) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS daily_snapshots (
+                date TEXT PRIMARY KEY,
+                total_value_eur REAL,
+                total_cost_eur REAL,
+                holdings_json TEXT
+            )
+        """)
+
+
+def save_daily_snapshot(total_value: float, total_cost: float, holdings: list[dict]):
+    if total_value <= 0:
+        return
+    today = datetime.now().strftime("%Y-%m-%d")
+    with sqlite3.connect(SNAPSHOT_DB_FILE) as conn:
+        conn.execute(
+            """
+            INSERT INTO daily_snapshots (date, total_value_eur, total_cost_eur, holdings_json)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(date) DO UPDATE SET
+                total_value_eur = excluded.total_value_eur,
+                total_cost_eur = excluded.total_cost_eur,
+                holdings_json = excluded.holdings_json
+            """,
+            (today, round(total_value, 2), round(total_cost, 2), json.dumps(holdings)),
+        )
+
+
+init_snapshot_db()
+
+
 def resolve_ticker(isin: str, name: str) -> str:
-    """Maps ISIN -> Yahoo Finance ticker via override map, ISIN search, then name search."""
     if isin in ISIN_TO_TICKER:
         return ISIN_TO_TICKER[isin]
-
-    # 1. Try searching by ISIN
     try:
         hits = yf.Search(isin, max_results=1).quotes
         if hits and hits[0].get("symbol"):
             return hits[0]["symbol"]
     except Exception:
         pass
-
-    # 2. Fallback: search by cleaned name (helps for ETFs & mutual funds)
     clean_name = re.sub(r"\(.*?\)", "", name).strip()
     if clean_name:
         try:
@@ -163,12 +192,10 @@ def resolve_ticker(isin: str, name: str) -> str:
                 return hits[0]["symbol"]
         except Exception:
             pass
-
     return isin
 
 
 def load_tr_portfolio() -> dict:
-    """Loads Trade Republic CSV export (saved as tr_portfolio.json) into the dashboard."""
     if not os.path.exists(TR_PORTFOLIO_FILE):
         print(f"[TR] {TR_PORTFOLIO_FILE} not found — using DEFAULT_PORTFOLIO")
         return DEFAULT_PORTFOLIO.copy()
@@ -183,7 +210,6 @@ def load_tr_portfolio() -> dict:
                     continue
 
                 ticker = resolve_ticker(isin, name)
-
                 det_country = "United States"
                 for suffix, c_name in SUFFIX_TO_COUNTRY.items():
                     if ticker.endswith(suffix):
@@ -206,7 +232,6 @@ def load_tr_portfolio() -> dict:
                     "tr_price": price,
                     "tr_net_value": net_value,
                 }
-
         print(f"[TR] Loaded {len(mapped)} positions from {TR_PORTFOLIO_FILE}")
         return mapped if mapped else DEFAULT_PORTFOLIO.copy()
     except Exception as e:
@@ -237,17 +262,13 @@ def save_watchlist(data: dict):
 
 
 def get_live_quote(ticker: str) -> dict:
-    """Returns live price, currency, and daily % change for a stock, index, or FX pair."""
     if ISIN_REGEX.match(ticker.upper()):
         return {"price": None, "currency": "EUR", "change_pct": None}
-
     try:
         t = yf.Ticker(ticker)
         price = None
         prev_close = None
         currency = ""
-
-        # Try fast_info attributes first
         try:
             fi = t.fast_info
             price = getattr(fi, "last_price", None)
@@ -256,7 +277,6 @@ def get_live_quote(ticker: str) -> dict:
         except Exception:
             pass
 
-        # Reliable fallback using recent daily history
         if price is None or prev_close is None:
             hist = t.history(period="5d")
             if not hist.empty:
@@ -294,7 +314,6 @@ def fetch_google_news(query: str, region: str, max_results: int = 4) -> list[dic
     hl, gl, ceid = COUNTRY_TO_GNEWS.get(region.lower(), ("en-US", "US", "US:en"))
     encoded_q = quote_plus(f"{query} when:7d")
     url = f"https://news.google.com/rss/search?q={encoded_q}&hl={hl}&gl={gl}&ceid={ceid}"
-
     items = []
     try:
         feed = feedparser.parse(url)
@@ -332,9 +351,80 @@ portfolio_state = load_tr_portfolio()
 watchlist_state = load_watchlist()
 
 
+# ---------------------------------------------------------------------------
+# New Endpoints: Historical Snapshots & Threshold Alerts
+# ---------------------------------------------------------------------------
+@app.get("/api/portfolio/history")
+def get_portfolio_history(limit: int = 365):
+    """Returns daily SQLite net-worth snapshots for charting true portfolio equity."""
+    with sqlite3.connect(SNAPSHOT_DB_FILE) as conn:
+        rows = conn.execute(
+            "SELECT date, total_value_eur, total_cost_eur FROM daily_snapshots ORDER BY date ASC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return {
+        "ok": True,
+        "snapshots": [
+            {
+                "date": r[0],
+                "total_value_eur": r[1],
+                "total_cost_eur": r[2],
+                "pnl_eur": round(r[1] - r[2], 2) if r[2] else None,
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.get("/api/alerts")
+def get_threshold_alerts(move_threshold_pct: float = 4.0):
+    """Flags holdings moving > ±move_threshold_pct intraday or hitting RSI < 30 / > 70."""
+    alerts = []
+    for ticker, info in portfolio_state.items():
+        if info.get("is_macro_only") or ISIN_REGEX.match(ticker.upper()):
+            continue
+        name = info.get("name", ticker)
+        q = get_live_quote(ticker)
+        chg = q.get("change_pct")
+        if chg is not None and abs(chg) >= move_threshold_pct:
+            alerts.append({
+                "ticker": ticker,
+                "name": name,
+                "type": "BIG_MOVE",
+                "severity": "high" if abs(chg) >= 7.0 else "medium",
+                "message": f"{'Surged' if chg > 0 else 'Dropped'} {chg:+.2f}% today",
+            })
+
+        try:
+            hist = yf.Ticker(ticker).history(period="3mo", interval="1d")
+            if len(hist) >= 20:
+                rsi_s = ta.rsi(hist["Close"], length=14)
+                if rsi_s is not None and not rsi_s.dropna().empty:
+                    rsi_val = round(float(rsi_s.dropna().iloc[-1]), 1)
+                    if rsi_val < 30:
+                        alerts.append({
+                            "ticker": ticker,
+                            "name": name,
+                            "type": "RSI_OVERSOLD",
+                            "severity": "medium",
+                            "message": f"RSI(14) = {rsi_val} (Oversold < 30)",
+                        })
+                    elif rsi_val > 70:
+                        alerts.append({
+                            "ticker": ticker,
+                            "name": name,
+                            "type": "RSI_OVERBOUGHT",
+                            "severity": "medium",
+                            "message": f"RSI(14) = {rsi_val} (Overbought > 70)",
+                        })
+        except Exception:
+            pass
+
+    return {"ok": True, "count": len(alerts), "alerts": alerts}
+
+
 @app.get("/api/markets")
 def get_markets():
-    """Returns live values for major global stock exchanges and FX pairs."""
     result = {}
     for ticker, meta in MAJOR_MARKETS.items():
         quote = get_live_quote(ticker)
@@ -344,7 +434,6 @@ def get_markets():
 
 @app.get("/api/chart/{ticker}")
 def get_stock_chart(ticker: str, period: str = "1mo"):
-    """Returns historical price points for a stock, index, or FX pair."""
     clean_period = period.lower() if period.lower() in PERIOD_TO_INTERVAL else "1mo"
     if ISIN_REGEX.match(ticker.upper()):
         return {"ticker": ticker, "period": clean_period, "points": []}
@@ -383,7 +472,6 @@ def _get_benchmark_ticker(symbol: str) -> str:
 
 
 def build_backtest_comparison(test_df: pd.DataFrame, y_test_dir, xgb_pred_dir, fee_bps: float = 10.0) -> dict:
-    """Computes Base-100 holdout equity curves (net of fees/spread) and strategy comparison metrics."""
     if test_df is None or len(test_df) < 2:
         return {"fee_bps": fee_bps, "equity_curve": [], "comparison": []}
 
@@ -408,7 +496,7 @@ def build_backtest_comparison(test_df: pd.DataFrame, y_test_dir, xgb_pred_dir, f
 
     def _run_curve(sig):
         pos = np.zeros(len(sig))
-        pos[1:] = sig[:-1]  # trade executed on next bar (no lookahead)
+        pos[1:] = sig[:-1]
         turnover = np.abs(np.diff(pos, prepend=0.0))
         strat_ret = pos * daily_ret - turnover * fee
         equity = np.cumprod(1.0 + strat_ret) * 100.0
@@ -429,55 +517,28 @@ def build_backtest_comparison(test_df: pd.DataFrame, y_test_dir, xgb_pred_dir, f
     sma_acc = round(float(np.mean(sma_sig.astype(int) == y_true) * 100.0), 1)
     naive_acc = round(float(np.mean(naive_sig.astype(int) == y_true) * 100.0), 1)
 
-    equity_curve = [
-        {
-            "date": dates[i],
-            "xgboost": round(float(xgb_eq[i]), 2),
-            "buy_hold": round(float(bh_eq[i]), 2),
-            "sma_cross": round(float(sma_eq[i]), 2),
-        }
-        for i in range(len(dates))
-    ]
-
-    comparison = [
-        {
-            "model": "XGBoost (Net of Fees)",
-            "accuracy_pct": xgb_acc,
-            "total_return_pct": xgb_ret,
-            "max_drawdown_pct": xgb_dd,
-            "sharpe": xgb_sh,
-            "trades": xgb_tr,
-        },
-        {
-            "model": "SMA/EMA 20-50 Crossover",
-            "accuracy_pct": sma_acc,
-            "total_return_pct": sma_ret,
-            "max_drawdown_pct": sma_dd,
-            "sharpe": sma_sh,
-            "trades": sma_tr,
-        },
-        {
-            "model": "Naive Buy & Hold (Always UP)",
-            "accuracy_pct": naive_acc,
-            "total_return_pct": bh_ret,
-            "max_drawdown_pct": bh_dd,
-            "sharpe": bh_sh,
-            "trades": 1,
-        },
-    ]
-
     return {
         "fee_bps": fee_bps,
-        "equity_curve": equity_curve,
-        "comparison": comparison,
+        "equity_curve": [
+            {
+                "date": dates[i],
+                "xgboost": round(float(xgb_eq[i]), 2),
+                "buy_hold": round(float(bh_eq[i]), 2),
+                "sma_cross": round(float(sma_eq[i]), 2),
+            }
+            for i in range(len(dates))
+        ],
+        "comparison": [
+            {"model": "XGBoost (Net of Fees)", "accuracy_pct": xgb_acc, "total_return_pct": xgb_ret, "max_drawdown_pct": xgb_dd, "sharpe": xgb_sh, "trades": xgb_tr},
+            {"model": "SMA/EMA 20-50 Crossover", "accuracy_pct": sma_acc, "total_return_pct": sma_ret, "max_drawdown_pct": sma_dd, "sharpe": sma_sh, "trades": sma_tr},
+            {"model": "Naive Buy & Hold (Always UP)", "accuracy_pct": naive_acc, "total_return_pct": bh_ret, "max_drawdown_pct": bh_dd, "sharpe": bh_sh, "trades": 1},
+        ],
     }
 
 
 def make_ipo_safe_features(df: pd.DataFrame, bench_df: pd.DataFrame) -> pd.DataFrame:
-    """Short-window, relative features that work for newly listed IPOs (as few as 10 trading days)."""
     out = df[["Open", "High", "Low", "Close", "Volume"]].copy()
     out.index = pd.to_datetime(out.index).tz_localize(None)
-
     bench = bench_df[["Close"]].rename(columns={"Close": "bench_close"}).copy()
     bench.index = pd.to_datetime(bench.index).tz_localize(None)
     out = out.join(bench, how="left")
@@ -486,16 +547,13 @@ def make_ipo_safe_features(df: pd.DataFrame, bench_df: pd.DataFrame) -> pd.DataF
     ipo_open = float(out["Open"].iloc[0]) if float(out["Open"].iloc[0]) > 0 else float(out["Close"].iloc[0])
     out["days_since_ipo"] = np.arange(1, len(out) + 1)
     out["ret_since_ipo"] = out["Close"] / ipo_open - 1.0
-
     out["ret_1d"] = out["Close"].pct_change(1)
     out["ret_3d"] = out["Close"].pct_change(3)
     out["ret_5d"] = out["Close"].pct_change(5)
     out["intraday_range"] = (out["High"] - out["Low"]) / (out["Open"] + 1e-9)
     out["vol_5d"] = out["ret_1d"].rolling(5, min_periods=2).std()
-
     out["bench_ret_5d"] = out["bench_close"].pct_change(5)
     out["excess_ret_5d"] = out["ret_5d"] - out["bench_ret_5d"]
-
     first_5_vol = float(out["Volume"].iloc[:5].median())
     out["vol_vs_ipo_median"] = out["Volume"] / max(first_5_vol, 1.0)
     return out
@@ -503,14 +561,9 @@ def make_ipo_safe_features(df: pd.DataFrame, bench_df: pd.DataFrame) -> pd.DataF
 
 @app.get("/api/predict/{ticker}")
 def predict_stock(ticker: str, horizon: int = 5):
-    """
-    Trains regularized XGBoost on 5y pandas-ta-classic indicators for mature stocks.
-    Automatically falls back to IPO-safe short-window features when history < 200 days.
-    """
     symbol = ticker.strip().upper()
     if ISIN_REGEX.match(symbol):
         return {"ok": False, "error": "Cannot forecast a raw ISIN. Use a Yahoo Finance ticker."}
-
     horizon = max(1, min(horizon, 20))
 
     try:
@@ -526,9 +579,6 @@ def predict_stock(ticker: str, horizon: int = 5):
         except Exception:
             name = symbol
 
-        # =====================================================================
-        # BRANCH A: IPO / LOW-HISTORY MODE (10 to 199 trading days)
-        # =====================================================================
         if is_ipo_mode:
             bench_ticker = _get_benchmark_ticker(symbol)
             bench_hist = yf.Ticker(bench_ticker).history(period="1y", interval="1d")
@@ -547,7 +597,6 @@ def predict_stock(ticker: str, horizon: int = 5):
             latest_features = df[feature_cols].dropna().iloc[[-1]]
             latest_row = df.loc[latest_features.index[0]]
             train_df = df.dropna(subset=feature_cols + ["target_ret", "target_dir"]).copy()
-
             if len(train_df) < 5:
                 return {"ok": False, "error": f"Insufficient clean rows ({len(train_df)}) for IPO forecast."}
 
@@ -557,20 +606,10 @@ def predict_stock(ticker: str, horizon: int = 5):
             yd_train, yd_test = y_dir.iloc[:split_idx], y_dir.iloc[split_idx:]
             yr_train, yr_test = y_ret.iloc[:split_idx], y_ret.iloc[split_idx:]
             test_df = train_df.iloc[split_idx:]
-
             baseline_up_pct = round(float(yd_test.mean()) * 100, 1) if len(yd_test) else round(float(y_dir.mean()) * 100, 1)
 
-            clf = XGBClassifier(
-                n_estimators=30, max_depth=2, learning_rate=0.05,
-                min_child_weight=3, reg_lambda=8.0,
-                subsample=0.8, colsample_bytree=0.8, random_state=42, eval_metric="logloss",
-            )
-            reg = XGBRegressor(
-                n_estimators=30, max_depth=2, learning_rate=0.05,
-                min_child_weight=3, reg_lambda=8.0,
-                subsample=0.8, colsample_bytree=0.8, random_state=42,
-            )
-
+            clf = XGBClassifier(n_estimators=30, max_depth=2, learning_rate=0.05, min_child_weight=3, reg_lambda=8.0, subsample=0.8, colsample_bytree=0.8, random_state=42, eval_metric="logloss")
+            reg = XGBRegressor(n_estimators=30, max_depth=2, learning_rate=0.05, min_child_weight=3, reg_lambda=8.0, subsample=0.8, colsample_bytree=0.8, random_state=42)
             clf.fit(X_train, yd_train)
             reg.fit(X_train, yr_train)
             xgb_pred_dir = clf.predict(X_test) if len(yd_test) else np.array([])
@@ -580,7 +619,6 @@ def predict_stock(ticker: str, horizon: int = 5):
 
             clf.fit(X, y_dir)
             reg.fit(X, y_ret)
-
             prob_up = float(clf.predict_proba(latest_features)[0][1])
             pred_ret = float(reg.predict(latest_features)[0])
             last_close = float(latest_row["Close"])
@@ -592,7 +630,6 @@ def predict_stock(ticker: str, horizon: int = 5):
                 [{"feature": col, "importance": round(float(val) * 100, 1)} for col, val in zip(feature_cols, clf.feature_importances_)],
                 key=lambda x: x["importance"], reverse=True,
             )[:6]
-
             chart_points = [
                 {"date": idx.strftime("%Y-%m-%d"), "close": round(float(row["Close"]), 2), "ema20": None, "ema50": None, "forecast": None}
                 for idx, row in df.tail(90).iterrows()
@@ -601,49 +638,25 @@ def predict_stock(ticker: str, horizon: int = 5):
             chart_points.append({"date": target_day, "close": None, "ema20": None, "ema50": None, "forecast": pred_price})
 
             return {
-                "ok": True,
-                "ticker": symbol,
-                "name": name,
-                "currency": quote.get("currency") or "USD",
-                "horizon_days": eff_horizon,
-                "low_history_mode": True,
-                "days_listed": int(len(df)),
-                "benchmark": bench_ticker,
-                "last_close": round(last_close, 2),
-                "predicted_date": target_day,
-                "direction": direction,
-                "prob_up_pct": round(prob_up * 100, 1),
-                "confidence_pct": confidence_pct,
-                "predicted_return_pct": round(pred_ret * 100, 2),
-                "predicted_price": pred_price,
-                "test_accuracy_pct": round(test_acc * 100, 1),
-                "baseline_up_pct": baseline_up_pct,
+                "ok": True, "ticker": symbol, "name": name, "currency": quote.get("currency") or "USD",
+                "horizon_days": eff_horizon, "low_history_mode": True, "days_listed": int(len(df)),
+                "benchmark": bench_ticker, "last_close": round(last_close, 2), "predicted_date": target_day,
+                "direction": direction, "prob_up_pct": round(prob_up * 100, 1), "confidence_pct": confidence_pct,
+                "predicted_return_pct": round(pred_ret * 100, 2), "predicted_price": pred_price,
+                "test_accuracy_pct": round(test_acc * 100, 1), "baseline_up_pct": baseline_up_pct,
                 "test_mae_pct": round(test_mae * 100, 2),
-                "indicators": {
-                    "rsi_14": None,
-                    "macd": None,
-                    "ema_20": None,
-                    "ema_50": None,
-                    "excess_ret_5d_pct": round(float(latest_row["excess_ret_5d"]) * 100, 2) if pd.notna(latest_row["excess_ret_5d"]) else None,
-                },
-                "importances": importances,
-                "chart": chart_points,
-                "backtest": backtest,
+                "indicators": {"rsi_14": None, "macd": None, "ema_20": None, "ema_50": None, "excess_ret_5d_pct": round(float(latest_row["excess_ret_5d"]) * 100, 2) if pd.notna(latest_row["excess_ret_5d"]) else None},
+                "importances": importances, "chart": chart_points, "backtest": backtest,
             }
 
-        # =====================================================================
-        # BRANCH B: STANDARD MATURE-STOCK MODE (>= 200 trading days)
-        # =====================================================================
         df = hist[["Open", "High", "Low", "Close", "Volume"]].copy()
         df.index = pd.to_datetime(df.index).tz_localize(None)
-
         df["ret_1d"] = df["Close"].pct_change(1)
         df["ret_3d"] = df["Close"].pct_change(3)
         df["ret_5d"] = df["Close"].pct_change(5)
         df["vol_5d"] = df["ret_1d"].rolling(5).std()
         df["vol_10d"] = df["ret_1d"].rolling(10).std()
         df["vol_ratio"] = df["Volume"] / (df["Volume"].rolling(20).mean() + 1e-9)
-
         df["rsi_14"] = ta.rsi(df["Close"], length=14)
         df["ema_12"] = ta.ema(df["Close"], length=12)
         df["ema_20"] = ta.ema(df["Close"], length=20)
@@ -667,16 +680,14 @@ def predict_stock(ticker: str, horizon: int = 5):
         df["target_ret"] = df["Close"].pct_change(horizon).shift(-horizon)
         df["target_dir"] = (df["target_ret"] > 0).astype(int)
 
-        feature_cols = [
+        feature_cols = [c for c in [
             "ret_1d", "ret_3d", "ret_5d", "vol_5d", "vol_10d", "vol_ratio",
             "rsi_14", "ema_12_26_diff", "price_vs_ema20", "price_vs_ema50",
             "macd", "macd_hist", "macd_signal", "bb_pos",
-        ]
-        feature_cols = [c for c in feature_cols if c in df.columns]
+        ] if c in df.columns]
 
         latest_features = df[feature_cols].dropna().iloc[[-1]]
         latest_row = df.loc[latest_features.index[0]]
-
         train_df = df.dropna(subset=feature_cols + ["target_ret", "target_dir"]).copy()
         if len(train_df) < 120:
             return {"ok": False, "error": "Insufficient clean rows after indicator calculation."}
@@ -687,31 +698,20 @@ def predict_stock(ticker: str, horizon: int = 5):
         yd_train, yd_test = y_dir.iloc[:split_idx], y_dir.iloc[split_idx:]
         yr_train, yr_test = y_ret.iloc[:split_idx], y_ret.iloc[split_idx:]
         test_df = train_df.iloc[split_idx:]
-
         baseline_up_pct = round(float(yd_test.mean()) * 100, 1)
 
-        clf = XGBClassifier(
-            n_estimators=60, max_depth=2, learning_rate=0.05,
-            min_child_weight=10, reg_lambda=5.0,
-            subsample=0.8, colsample_bytree=0.7, random_state=42, eval_metric="logloss",
-        )
+        clf = XGBClassifier(n_estimators=60, max_depth=2, learning_rate=0.05, min_child_weight=10, reg_lambda=5.0, subsample=0.8, colsample_bytree=0.7, random_state=42, eval_metric="logloss")
         clf.fit(X_train, yd_train)
         xgb_pred_dir = clf.predict(X_test)
         test_acc = float(accuracy_score(yd_test, xgb_pred_dir))
 
-        reg = XGBRegressor(
-            n_estimators=60, max_depth=2, learning_rate=0.05,
-            min_child_weight=10, reg_lambda=5.0,
-            subsample=0.8, colsample_bytree=0.7, random_state=42,
-        )
+        reg = XGBRegressor(n_estimators=60, max_depth=2, learning_rate=0.05, min_child_weight=10, reg_lambda=5.0, subsample=0.8, colsample_bytree=0.7, random_state=42)
         reg.fit(X_train, yr_train)
         test_mae = float(mean_absolute_error(yr_test, reg.predict(X_test)))
-
         backtest = build_backtest_comparison(test_df, yd_test, xgb_pred_dir, fee_bps=10.0)
 
         clf.fit(X, y_dir)
         reg.fit(X, y_ret)
-
         prob_up = float(clf.predict_proba(latest_features)[0][1])
         pred_ret = float(reg.predict(latest_features)[0])
         last_close = float(latest_row["Close"])
@@ -720,60 +720,37 @@ def predict_stock(ticker: str, horizon: int = 5):
         confidence_pct = round((prob_up if direction == "UP" else (1 - prob_up)) * 100, 1)
 
         importances = sorted(
-            [
-                {"feature": col, "importance": round(float(val) * 100, 1)}
-                for col, val in zip(feature_cols, clf.feature_importances_)
-            ],
-            key=lambda x: x["importance"],
-            reverse=True,
+            [{"feature": col, "importance": round(float(val) * 100, 1)} for col, val in zip(feature_cols, clf.feature_importances_)],
+            key=lambda x: x["importance"], reverse=True,
         )[:6]
 
-        recent = df.tail(90).copy()
-        chart_points = []
-        for idx, row in recent.iterrows():
-            chart_points.append({
+        chart_points = [
+            {
                 "date": idx.strftime("%Y-%m-%d"),
                 "close": round(float(row["Close"]), 2),
                 "ema20": round(float(row["ema_20"]), 2) if pd.notna(row["ema_20"]) else None,
                 "ema50": round(float(row["ema_50"]), 2) if pd.notna(row["ema_50"]) else None,
                 "forecast": None,
-            })
-
+            }
+            for idx, row in df.tail(90).iterrows()
+        ]
         target_day = (latest_features.index[0] + pd.offsets.BDay(horizon)).strftime("%Y-%m-%d")
-        chart_points.append({
-            "date": target_day,
-            "close": None,
-            "ema20": None,
-            "ema50": None,
-            "forecast": pred_price,
-        })
+        chart_points.append({"date": target_day, "close": None, "ema20": None, "ema50": None, "forecast": pred_price})
 
         return {
-            "ok": True,
-            "ticker": symbol,
-            "name": name,
-            "currency": quote.get("currency") or "USD",
-            "horizon_days": horizon,
-            "low_history_mode": False,
-            "last_close": round(last_close, 2),
-            "predicted_date": target_day,
-            "direction": direction,
-            "prob_up_pct": round(prob_up * 100, 1),
-            "confidence_pct": confidence_pct,
-            "predicted_return_pct": round(pred_ret * 100, 2),
-            "predicted_price": pred_price,
-            "test_accuracy_pct": round(test_acc * 100, 1),
-            "baseline_up_pct": baseline_up_pct,
-            "test_mae_pct": round(test_mae * 100, 2),
+            "ok": True, "ticker": symbol, "name": name, "currency": quote.get("currency") or "USD",
+            "horizon_days": horizon, "low_history_mode": False, "last_close": round(last_close, 2),
+            "predicted_date": target_day, "direction": direction, "prob_up_pct": round(prob_up * 100, 1),
+            "confidence_pct": confidence_pct, "predicted_return_pct": round(pred_ret * 100, 2),
+            "predicted_price": pred_price, "test_accuracy_pct": round(test_acc * 100, 1),
+            "baseline_up_pct": baseline_up_pct, "test_mae_pct": round(test_mae * 100, 2),
             "indicators": {
                 "rsi_14": round(float(latest_row["rsi_14"]), 1) if pd.notna(latest_row["rsi_14"]) else None,
                 "macd": round(float(latest_row["macd"]), 3) if "macd" in latest_row and pd.notna(latest_row["macd"]) else None,
                 "ema_20": round(float(latest_row["ema_20"]), 2) if pd.notna(latest_row["ema_20"]) else None,
                 "ema_50": round(float(latest_row["ema_50"]), 2) if pd.notna(latest_row["ema_50"]) else None,
             },
-            "importances": importances,
-            "chart": chart_points,
-            "backtest": backtest,
+            "importances": importances, "chart": chart_points, "backtest": backtest,
         }
     except Exception as e:
         print(f"[PREDICT ERROR] {symbol}: {e}")
@@ -782,29 +759,20 @@ def predict_stock(ticker: str, horizon: int = 5):
 
 @app.get("/api/assets")
 def get_assets():
-    """Returns portfolio & watchlist enriched with live stock prices."""
     global watchlist_state
     watchlist_state = load_watchlist()
-    return {
-        "portfolio": attach_prices(portfolio_state),
-        "watchlist": attach_prices(watchlist_state),
-    }
+    return {"portfolio": attach_prices(portfolio_state), "watchlist": attach_prices(watchlist_state)}
 
 
 @app.post("/api/portfolio/sync-tr")
 def sync_tr_portfolio():
-    """Reloads tr_portfolio.json without restarting Uvicorn."""
     global portfolio_state
     portfolio_state = load_tr_portfolio()
-    return {
-        "portfolio": attach_prices(portfolio_state),
-        "watchlist": attach_prices(watchlist_state),
-    }
+    return {"portfolio": attach_prices(portfolio_state), "watchlist": attach_prices(watchlist_state)}
 
 
 @app.post("/api/trade/order")
 def place_tr_order(req: TradeOrderRequest):
-    """Places a real Trade Republic order (or previews it when dry_run=True)."""
     isin = req.isin.strip().upper()
     side = req.side.lower().strip()
     if side not in ("buy", "sell"):
@@ -823,36 +791,19 @@ def place_tr_order(req: TradeOrderRequest):
                        + ")",
         }
 
-    # Lazy import so the backend always boots cleanly even without trapi installed
     try:
         from trapi import TradeRepublic, Blocking
     except ImportError:
-        return {
-            "ok": False,
-            "error": (
-                "trapi is not installed in this venv (or exports different names). "
-                "Keep DRY RUN enabled, or run: pip install git+https://github.com/LukasRahn/TradeRepublicApi"
-            ),
-        }
+        return {"ok": False, "error": "trapi is not installed in this venv. Keep DRY RUN enabled."}
 
     try:
         tr = Blocking(TradeRepublic(session_file="~/.trapi/session.txt"))
         if not tr.resume():
             return {"ok": False, "error": "TR session expired. Run `trapi login` in terminal."}
-
         if req.order_type == "limit":
-            result = tr.limit_order(
-                isin=isin,
-                order_type=side,
-                size=req.size,
-                limit=req.limit_price,
-            )
+            result = tr.limit_order(isin=isin, order_type=side, size=req.size, limit=req.limit_price)
         else:
-            result = tr.market_order(
-                isin=isin,
-                order_type=side,
-                size=req.size,
-            )
+            result = tr.market_order(isin=isin, order_type=side, size=req.size)
         return {"ok": True, "dry_run": False, "result": result}
     except Exception as e:
         return {"ok": False, "error": str(e)}
@@ -860,12 +811,10 @@ def place_tr_order(req: TradeOrderRequest):
 
 @app.get("/api/portfolio/overview")
 def get_portfolio_overview():
-    """Returns Trade Republic holdings with live EUR-converted value, weight %, and P&L."""
     holdings = []
     total_value = 0.0
     total_cost = 0.0
 
-    # 1. Fetch live FX rates once per refresh + currency converter
     eur_usd = get_live_quote("EURUSD=X").get("price") or 1.08
     eur_gbp = get_live_quote("EURGBP=X").get("price") or 0.85
     eur_inr = get_live_quote("EURINR=X").get("price") or 90.0
@@ -873,7 +822,7 @@ def get_portfolio_overview():
     def to_eur(amount: float, currency: str) -> float:
         curr = (currency or "EUR").strip()
         curr_up = curr.upper()
-        if curr == "GBp" or curr_up == "GBX":  # London pence (1/100 GBP)
+        if curr == "GBp" or curr_up == "GBX":
             return (amount / 100.0) / eur_gbp
         if curr_up == "GBP":
             return amount / eur_gbp
@@ -891,35 +840,23 @@ def get_portfolio_overview():
         raw_currency = quote.get("currency") or "EUR"
         day_change_pct = quote.get("change_pct")
 
-        # 2. Convert to EUR + 3x sanity guard vs Trade Republic CSV price
         tr_price = info.get("tr_price")
         if raw_price is not None:
             price_eur = to_eur(raw_price, raw_currency)
             if tr_price and tr_price > 0 and (price_eur > tr_price * 3 or price_eur < tr_price / 3):
-                print(
-                    f"[PRICE SANITY] {ticker}: live={price_eur:.2f} EUR "
-                    f"(raw {raw_price} {raw_currency}) vs TR={tr_price:.2f} EUR — using TR price"
-                )
                 price_eur = tr_price
         else:
             price_eur = tr_price
 
         shares = float(info.get("shares") or 0)
         avg_buy = float(info.get("avg_buy") or 0)
-
-        # 3. Use price_eur * shares and always output EUR
-        value = (
-            round(price_eur * shares, 2)
-            if (price_eur is not None and shares > 0)
-            else round(info.get("tr_net_value") or 0.0, 2)
-        )
+        value = round(price_eur * shares, 2) if (price_eur is not None and shares > 0) else round(info.get("tr_net_value") or 0.0, 2)
         cost = round(avg_buy * shares, 2) if (avg_buy > 0 and shares > 0) else 0.0
         pnl = round(value - cost, 2) if cost > 0 else None
         pnl_pct = round(((value - cost) / cost) * 100, 2) if cost > 0 else None
 
         total_value += value
         total_cost += cost
-
         holdings.append({
             "ticker": ticker,
             "name": info.get("name", ticker),
@@ -939,9 +876,10 @@ def get_portfolio_overview():
         h["weight_pct"] = round((h["value"] / total_value) * 100, 2) if total_value > 0 else 0.0
 
     holdings.sort(key=lambda x: x["value"], reverse=True)
+    save_daily_snapshot(total_value, total_cost, holdings)
+
     total_pnl = round(total_value - total_cost, 2) if total_cost > 0 else None
     total_pnl_pct = round(((total_value - total_cost) / total_cost) * 100, 2) if total_cost > 0 else None
-
     return {
         "total_value": round(total_value, 2),
         "total_cost": round(total_cost, 2),
@@ -953,23 +891,13 @@ def get_portfolio_overview():
 
 @app.get("/api/portfolio/analyze")
 def analyze_portfolio(risk_free_rate: float = 0.03):
-    """Analyzes current TR holdings: Sharpe ratio, volatility, and Max-Sharpe rebalance."""
-    tickers = [
-        t for t, info in portfolio_state.items()
-        if not info.get("is_macro_only") and not ISIN_REGEX.match(t.upper())
-    ]
+    tickers = [t for t, info in portfolio_state.items() if not info.get("is_macro_only") and not ISIN_REGEX.match(t.upper())]
     if len(tickers) < 2:
         return {"ok": False, "error": "Need at least 2 valid tickers in portfolio to analyze."}
-
     try:
         raw = yf.download(tickers, period="2y", interval="1d", progress=False, threads=False)
-        prices = (
-            raw["Close"].dropna(how="all")
-            if isinstance(raw.columns, pd.MultiIndex)
-            else raw[["Close"]].rename(columns={"Close": tickers[0]})
-        )
+        prices = raw["Close"].dropna(how="all") if isinstance(raw.columns, pd.MultiIndex) else raw[["Close"]].rename(columns={"Close": tickers[0]})
         prices = prices.dropna(axis=1, thresh=int(len(prices) * 0.7)).ffill().dropna()
-
         valid_tickers = list(prices.columns)
         if len(valid_tickers) < 2:
             return {"ok": False, "error": "Not enough overlapping price history for portfolio tickers."}
@@ -979,16 +907,13 @@ def analyze_portfolio(risk_free_rate: float = 0.03):
             info = portfolio_state.get(t, {})
             val = float(info.get("tr_net_value") or 0)
             if val <= 0:
-                shares = float(info.get("shares") or 0)
-                val = shares * float(prices[t].iloc[-1])
+                val = float(info.get("shares") or 0) * float(prices[t].iloc[-1])
             raw_vals[t] = max(val, 0.0)
 
         total_val = sum(raw_vals.values()) or 1.0
         current_weights = {t: raw_vals[t] / total_val for t in valid_tickers}
-
         mu = expected_returns.mean_historical_return(prices)
         S = risk_models.CovarianceShrinkage(prices).ledoit_wolf()
-
         w_vec = np.array([current_weights[t] for t in valid_tickers])
         curr_ret = float(np.dot(w_vec, mu.values))
         curr_vol = float(np.sqrt(np.dot(w_vec.T, np.dot(S.values, w_vec))))
@@ -999,60 +924,36 @@ def analyze_portfolio(risk_free_rate: float = 0.03):
         opt_weights = ef.clean_weights()
         opt_ret, opt_vol, opt_sharpe = ef.portfolio_performance(risk_free_rate=risk_free_rate)
 
-        comparison = []
-        for t in valid_tickers:
-            cw = round(current_weights[t] * 100, 1)
-            ow = round(opt_weights.get(t, 0.0) * 100, 1)
-            comparison.append({
-                "ticker": t,
-                "name": portfolio_state.get(t, {}).get("name", t),
-                "current_pct": cw,
-                "optimal_pct": ow,
-                "delta_pct": round(ow - cw, 1),
-            })
-        comparison.sort(key=lambda x: abs(x["delta_pct"]), reverse=True)
+        comparison = sorted([
+            {"ticker": t, "name": portfolio_state.get(t, {}).get("name", t), "current_pct": round(current_weights[t] * 100, 1), "optimal_pct": round(opt_weights.get(t, 0.0) * 100, 1), "delta_pct": round((opt_weights.get(t, 0.0) - current_weights[t]) * 100, 1)}
+            for t in valid_tickers
+        ], key=lambda x: abs(x["delta_pct"]), reverse=True)
 
         return {
             "ok": True,
-            "current": {
-                "expected_return_pct": round(curr_ret * 100, 2),
-                "volatility_pct": round(curr_vol * 100, 2),
-                "sharpe": round(curr_sharpe, 2),
-            },
-            "optimal": {
-                "expected_return_pct": round(opt_ret * 100, 2),
-                "volatility_pct": round(opt_vol * 100, 2),
-                "sharpe": round(opt_sharpe, 2),
-            },
+            "current": {"expected_return_pct": round(curr_ret * 100, 2), "volatility_pct": round(curr_vol * 100, 2), "sharpe": round(curr_sharpe, 2)},
+            "optimal": {"expected_return_pct": round(opt_ret * 100, 2), "volatility_pct": round(opt_vol * 100, 2), "sharpe": round(opt_sharpe, 2)},
             "weights": comparison,
         }
     except Exception as e:
-        print(f"[ANALYZE ERROR] {e}")
         return {"ok": False, "error": str(e)}
 
 
 @app.get("/api/portfolio/scan-suggest")
 def scan_and_suggest(risk_free_rate: float = 0.03, top_n: int = 5):
-    """Scans MARKET_UNIVERSE for low-correlation, high-Sharpe candidates to diversify the depot."""
-    held = [
-        t for t, info in portfolio_state.items()
-        if not info.get("is_macro_only") and not ISIN_REGEX.match(t.upper())
-    ]
+    held = [t for t, info in portfolio_state.items() if not info.get("is_macro_only") and not ISIN_REGEX.match(t.upper())]
     candidates = [t for t in MARKET_UNIVERSE.keys() if t not in held]
     all_tickers = list(dict.fromkeys(held + candidates))
-
     try:
         raw = yf.download(all_tickers, period="2y", interval="1d", progress=False, threads=False)
         prices = raw["Close"].dropna(how="all") if isinstance(raw.columns, pd.MultiIndex) else raw[["Close"]]
         prices = prices.dropna(axis=1, thresh=int(len(prices) * 0.7)).ffill().dropna()
-
         returns = prices.pct_change().dropna()
         valid_held = [t for t in held if t in returns.columns]
         if not valid_held:
             return {"ok": False, "error": "No valid held tickers available for correlation scan."}
 
         port_ret_series = returns[valid_held].mean(axis=1)
-
         suggestions = []
         for t in candidates:
             if t not in returns.columns:
@@ -1062,22 +963,14 @@ def scan_and_suggest(risk_free_rate: float = 0.03, top_n: int = 5):
             ann_vol = float(r.std() * np.sqrt(252))
             sharpe = (ann_ret - risk_free_rate) / ann_vol if ann_vol > 0 else -99.0
             corr = float(r.corr(port_ret_series))
-
-            score = sharpe - (0.5 * corr)
             suggestions.append({
-                "ticker": t,
-                "name": MARKET_UNIVERSE[t],
-                "ann_return_pct": round(ann_ret * 100, 2),
-                "ann_volatility_pct": round(ann_vol * 100, 2),
-                "sharpe": round(sharpe, 2),
-                "corr_with_portfolio": round(corr, 2),
-                "score": round(score, 2),
+                "ticker": t, "name": MARKET_UNIVERSE[t],
+                "ann_return_pct": round(ann_ret * 100, 2), "ann_volatility_pct": round(ann_vol * 100, 2),
+                "sharpe": round(sharpe, 2), "corr_with_portfolio": round(corr, 2), "score": round(sharpe - (0.5 * corr), 2),
             })
-
         suggestions.sort(key=lambda x: x["score"], reverse=True)
         return {"ok": True, "scanned_count": len(suggestions), "suggestions": suggestions[:top_n]}
     except Exception as e:
-        print(f"[SCAN SUGGEST ERROR] {e}")
         return {"ok": False, "error": str(e)}
 
 
@@ -1094,13 +987,7 @@ def add_asset(req: AddAssetRequest):
     if req.is_country:
         region = req.query.strip().title()
         key = f"MACRO_{region.upper().replace(' ', '_')}"
-        entry = {
-            "name": f"{region} Financial Markets",
-            "region": region,
-            "keywords": [region.lower(), "economy", "stock market"],
-            "is_macro_only": True,
-            "category": req.target,
-        }
+        entry = {"name": f"{region} Financial Markets", "region": region, "keywords": [region.lower(), "economy", "stock market"], "is_macro_only": True, "category": req.target}
     else:
         ticker = req.query.strip().upper()
         det_country = "United States"
@@ -1115,12 +1002,7 @@ def add_asset(req: AddAssetRequest):
         except Exception:
             name = ticker
         key = ticker
-        entry = {
-            "name": name,
-            "region": region,
-            "keywords": [name.split()[0].lower()],
-            "category": req.target,
-        }
+        entry = {"name": name, "region": region, "keywords": [name.split()[0].lower()], "category": req.target}
 
     if req.target == "Watchlist":
         watchlist_state = load_watchlist()
@@ -1128,11 +1010,7 @@ def add_asset(req: AddAssetRequest):
         save_watchlist(watchlist_state)
     else:
         portfolio_state[key] = entry
-
-    return {
-        "portfolio": attach_prices(portfolio_state),
-        "watchlist": attach_prices(watchlist_state),
-    }
+    return {"portfolio": attach_prices(portfolio_state), "watchlist": attach_prices(watchlist_state)}
 
 
 @app.delete("/api/assets/{list_type}/{key}")
@@ -1144,14 +1022,9 @@ def delete_asset(list_type: str, key: str):
         if clean_key in watchlist_state:
             del watchlist_state[clean_key]
             save_watchlist(watchlist_state)
-            print(f"[WATCHLIST] Permanently deleted: {clean_key}")
     elif list_type.lower() == "portfolio" and clean_key in portfolio_state:
         del portfolio_state[clean_key]
-
-    return {
-        "portfolio": attach_prices(portfolio_state),
-        "watchlist": attach_prices(watchlist_state),
-    }
+    return {"portfolio": attach_prices(portfolio_state), "watchlist": attach_prices(watchlist_state)}
 
 
 @app.post("/api/briefing")
@@ -1159,93 +1032,50 @@ def generate_briefing():
     global watchlist_state
     watchlist_state = load_watchlist()
     combined = {**portfolio_state, **watchlist_state}
-
-    # 1. Major Stock Exchanges & Currencies
     markets = {ticker: {**meta, **get_live_quote(ticker)} for ticker, meta in MAJOR_MARKETS.items()}
 
-    # 2. Country / Geopolitics / Macro News (grouped by country)
     COUNTRY_QUERIES = {
         "germany": "Deutschland (Wirtschaft OR EZB OR DAX OR Geopolitik OR Konjunktur)",
         "france": "France (économie OR BCE OR CAC OR géopolitique OR marché)",
         "japan": "日本 (経済 OR 日銀 OR 株式市場 OR 地政学)",
     }
-
     unique_regions = list(dict.fromkeys(info["region"] for info in combined.values()))
-    country_news = {}
-    for region in unique_regions:
-        q = COUNTRY_QUERIES.get(
-            region.lower(),
-            f'{region} (economy OR geopolitics OR "central bank" OR market)',
-        )
-        country_news[region] = fetch_google_news(q, region=region, max_results=3)
+    country_news = {
+        region: fetch_google_news(COUNTRY_QUERIES.get(region.lower(), f'{region} (economy OR geopolitics OR "central bank" OR market)'), region=region, max_results=3)
+        for region in unique_regions
+    }
 
-    # 3. Pure Company / Corporate News (non-geopolitical) with live stock prices + yfinance fallback
     company_news = {}
     for ticker, info in combined.items():
         if info.get("is_macro_only"):
             continue
         name, region = info["name"], info["region"]
         quote = get_live_quote(ticker)
-        short_name = name.split()[0]
-        q = f'"{short_name}" (earnings OR revenue OR stock OR results OR dividend)'
-        articles = fetch_google_news(q, region=region, max_results=2)
+        articles = fetch_google_news(f'"{name.split()[0]}" (earnings OR revenue OR stock OR results OR dividend)', region=region, max_results=2)
         if len(articles) < 2:
             articles.extend(fetch_yfinance_news(ticker, max_results=2))
-        company_news[ticker] = {
-            "name": name,
-            "region": region,
-            "category": info["category"],
-            **quote,
-            "articles": articles,
-        }
+        company_news[ticker] = {"name": name, "region": region, "category": info["category"], **quote, "articles": articles}
 
     def summarize_articles(label: str, articles: list[dict], kind: str) -> str:
         if not articles:
-            print(f"[SKIP] {label}: 0 articles")
             return f"No recent {kind} headlines found for {label}."
-        print(f"[LLM START] {label} ({len(articles)} articles)...")
         headlines = "\n".join(f"- [{a['source']}] {a['title']}" for a in articles)
         try:
             res = chat(
                 model="llama3.2",
                 messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            f"You are a Private Equity Quantitative Analyst. Write 2-3 short, original English bullet points "
-                            f"synthesizing the key takeaways of these {kind} news items for {label}. "
-                            "Translate any non-English text. Do not copy or repeat the article titles."
-                        ),
-                    },
+                    {"role": "system", "content": f"You are a Private Equity Quantitative Analyst. Write 2-3 short, original English bullet points synthesizing the key takeaways of these {kind} news items for {label}. Translate any non-English text. Do not copy or repeat the article titles."},
                     {"role": "user", "content": headlines},
                 ],
-                options={
-                    "temperature": 0.2,
-                    "num_ctx": 2048,
-                    "num_predict": 300,
-                },
+                options={"temperature": 0.2, "num_ctx": 2048, "num_predict": 300},
             )
-            content = (res.message.content or "").strip()
-            print(f"[LLM DONE] {label} -> {len(content)} chars")
-
-            if content:
-                return content
-            return "Model returned an empty response."
+            return (res.message.content or "").strip() or "Model returned an empty response."
         except Exception as e:
-            print(f"[LLM ERROR] {label}: {e}")
             return f"LLM Error: {e}"
 
     for region, articles in country_news.items():
-        country_news[region] = {
-            "summary": summarize_articles(region, articles, "economics & geopolitics"),
-        }
-
+        country_news[region] = {"summary": summarize_articles(region, articles, "economics & geopolitics")}
     for ticker, c in company_news.items():
         c["summary"] = summarize_articles(c["name"], c["articles"], "corporate & earnings")
         del c["articles"]
-
-    return {
-        "markets": markets,
-        "country_news": country_news,
-        "company_news": company_news,
-    }
+    return {"markets": markets, "country_news": country_news, "company_news": company_news}
