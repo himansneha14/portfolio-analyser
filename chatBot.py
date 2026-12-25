@@ -112,7 +112,7 @@ def analyst_chat(req: ChatRequest):
 
     try:
         res = chat(
-            model="dolphin3:8b",
+            model="eriktonon/gemma4-uncensored:12b",
             messages=messages,
             options={"temperature": 0.25, "num_ctx": 4096, "num_predict": 450},
         )

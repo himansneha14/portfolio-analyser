@@ -22,6 +22,26 @@ const TOOLTIP_STYLE = {
     borderRadius: "6px",
 };
 
+function getRewardVerdict(sharpe) {
+    if (sharpe >= 1.5) return {label: "Great reward for the risk", cls: "up"};
+    if (sharpe >= 0.8) return {label: "Solid reward for the risk", cls: "up"};
+    if (sharpe >= 0.2) return {label: "Okay, a bit bumpy", cls: "gold"};
+    return {label: "Lots of stress, low reward", cls: "down"};
+}
+
+function getDropVerdict(ddPct) {
+    const abs = Math.abs(ddPct);
+    if (abs < 10) return {label: "Mild dip", cls: "up"};
+    if (abs < 20) return {label: "Normal market swing", cls: "gold"};
+    return {label: "Heavy drop", cls: "down"};
+}
+
+function getSwingsVerdict(beta) {
+    if (beta < 0.85) return {label: "Calmer than market", cls: "up"};
+    if (beta <= 1.15) return {label: "Moves with market", cls: "gold"};
+    return {label: "Bigger swings than market", cls: "down"};
+}
+
 export default function RiskAnalytics() {
     const [benchmark, setBenchmark] = useState("URTH");
     const [period, setPeriod] = useState("1y");
@@ -45,20 +65,30 @@ export default function RiskAnalytics() {
             .catch(() => {});
     }, []);
 
+    const m = riskData?.metrics;
+    const reward = m ? getRewardVerdict(m.sharpe) : null;
+    const drop = m ? getDropVerdict(m.max_drawdown_pct) : null;
+    const swings = m ? getSwingsVerdict(m.beta) : null;
+
     return (
         <div style={{marginTop: "28px", borderTop: "1px solid rgba(255,255,255,0.08)", paddingTop: "22px"}}>
             <div className="section-header-row" style={{marginBottom: "14px"}}>
-                <h3 className="section-heading">RISK ANALYTICS &amp; BENCHMARK (BASE 100)</h3>
+                <div>
+                    <h3 className="section-heading">How Your Portfolio Handles Risk</h3>
+                    <p className="muted" style={{margin: "4px 0 0", fontSize: "0.82rem"}}>
+                        Plain-English health check compared against a global market benchmark.
+                    </p>
+                </div>
                 <div style={{display: "flex", gap: "8px", flexWrap: "wrap"}}>
                     <select
                         style={{width: "auto", marginBottom: 0}}
                         value={benchmark}
                         onChange={(e) => setBenchmark(e.target.value)}
                     >
-                        <option value="URTH">MSCI World (URTH)</option>
-                        <option value="^GSPC">S&amp;P 500 (^GSPC)</option>
-                        <option value="^NSEI">NIFTY 50 (^NSEI)</option>
-                        <option value="^GDAXI">DAX (^GDAXI)</option>
+                        <option value="URTH">Compare vs: MSCI World</option>
+                        <option value="^GSPC">Compare vs: S&amp;P 500</option>
+                        <option value="^NSEI">Compare vs: NIFTY 50</option>
+                        <option value="^GDAXI">Compare vs: DAX</option>
                     </select>
                     <div className="period-pills">
                         {["3mo", "6mo", "1y", "2y"].map((p) => (
@@ -74,43 +104,68 @@ export default function RiskAnalytics() {
                 </div>
             </div>
 
-            {loading && <p className="muted">Computing risk metrics &amp; benchmark overlay...</p>}
+            {loading && <p className="muted">Checking your portfolio risk &amp; benchmark...</p>}
             {riskData && !riskData.ok && <p className="down">{riskData.error}</p>}
 
-            {riskData?.ok && (
+            {riskData?.ok && m && (
                 <>
                     <div className="kpi-row">
+                        {/* Reward vs Stress (Sharpe / Sortino) */}
                         <div className="kpi-card">
-                            <div className="market-name">SORTINO / SHARPE</div>
-                            <div className="market-val" style={{fontSize: "1.35rem"}}>
-                                {riskData.metrics.sortino} / {riskData.metrics.sharpe}
+                            <div className="market-name">Reward for the Stress</div>
+                            <div className={`market-val ${reward.cls}`} style={{fontSize: "1.35rem"}}>
+                                {reward.label}
+                            </div>
+                            <div className="muted" style={{fontSize: "0.78rem", marginTop: "6px"}}>
+                                Sharpe <strong>{m.sharpe}</strong> • Downside-only (Sortino) <strong>{m.sortino}</strong>
                             </div>
                         </div>
+
+                        {/* Worst Drop (Max Drawdown) */}
                         <div className="kpi-card">
-                            <div className="market-name">MAX DRAWDOWN</div>
+                            <div className="market-name">Biggest Temporary Drop</div>
+                            <div className={`market-val ${drop.cls}`} style={{fontSize: "1.35rem"}}>
+                                {m.max_drawdown_pct}%
+                            </div>
+                            <div className="muted" style={{fontSize: "0.78rem", marginTop: "6px"}}>
+                                {drop.label} — worst peak-to-bottom dip in this period.
+                            </div>
+                        </div>
+
+                        {/* Realistic Bad Day (Daily VaR 95%) */}
+                        <div className="kpi-card">
+                            <div className="market-name">Typical &ldquo;Bad Day&rdquo;</div>
                             <div className="market-val down" style={{fontSize: "1.35rem"}}>
-                                {riskData.metrics.max_drawdown_pct}%
+                                {m.var_95_eur.toLocaleString("de-DE", {minimumFractionDigits: 2})} EUR
+                            </div>
+                            <div className="muted" style={{fontSize: "0.78rem", marginTop: "6px"}}>
+                                ({m.var_95_pct}%) — 19 out of 20 days are better than this.
                             </div>
                         </div>
+
+                        {/* Beat Market + Drama Level (Alpha / Beta) */}
                         <div className="kpi-card">
-                            <div className="market-name">DAILY VaR (95%)</div>
-                            <div className="market-val down" style={{fontSize: "1.35rem"}}>
-                                {riskData.metrics.var_95_pct}%
-                            </div>
-                            <div className="muted" style={{fontSize: "0.76rem"}}>
-                                {riskData.metrics.var_95_eur.toLocaleString("de-DE", {minimumFractionDigits: 2})} EUR
-                            </div>
-                        </div>
-                        <div className="kpi-card">
-                            <div className="market-name">ALPHA / BETA</div>
+                            <div className="market-name">Vs. {riskData.benchmark_name}</div>
                             <div
-                                className={`market-val ${riskData.metrics.alpha_pct >= 0 ? "up" : "down"}`}
+                                className={`market-val ${m.alpha_pct >= 0 ? "up" : "down"}`}
                                 style={{fontSize: "1.35rem"}}
                             >
-                                {riskData.metrics.alpha_pct >= 0 ? "+" : ""}
-                                {riskData.metrics.alpha_pct}% / β {riskData.metrics.beta}
+                                {m.alpha_pct >= 0 ? "Beating market" : "Trailing market"} ({m.alpha_pct >= 0 ? "+" : ""}
+                                {m.alpha_pct}%)
+                            </div>
+                            <div className="muted" style={{fontSize: "0.78rem", marginTop: "6px"}}>
+                                {swings.label} (Beta {m.beta}).
                             </div>
                         </div>
+                    </div>
+
+                    <div style={{marginBottom: "10px"}}>
+                        <h4 className="panel-label" style={{marginBottom: "4px"}}>
+                            If you invested €100 at the start
+                        </h4>
+                        <p className="muted" style={{margin: 0, fontSize: "0.8rem"}}>
+                            Tracks how €100 in your portfolio compares to €100 in {riskData.benchmark_name}.
+                        </p>
                     </div>
 
                     <div style={{width: "100%", height: "340px", marginBottom: "28px"}}>
@@ -118,13 +173,16 @@ export default function RiskAnalytics() {
                             <LineChart data={riskData.series}>
                                 <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)"/>
                                 <XAxis dataKey="date" stroke="#667085" tick={{fontSize: 11}}/>
-                                <YAxis domain={["auto", "auto"]} stroke="#667085" tick={{fontSize: 11}}/>
-                                <Tooltip contentStyle={TOOLTIP_STYLE}/>
+                                <YAxis domain={["auto", "auto"]} stroke="#667085" tick={{fontSize: 11}} unit="€"/>
+                                <Tooltip
+                                    formatter={(val, name) => [`€${Number(val).toFixed(2)}`, name]}
+                                    contentStyle={TOOLTIP_STYLE}
+                                />
                                 <Legend/>
                                 <Line
                                     type="monotone"
                                     dataKey="portfolio"
-                                    name="Portfolio"
+                                    name="Your Portfolio"
                                     stroke="#c9a96e"
                                     strokeWidth={2}
                                     dot={false}
@@ -145,12 +203,12 @@ export default function RiskAnalytics() {
 
             {exposure?.ok && (
                 <>
-                    <h3 className="panel-label" style={{marginBottom: "14px"}}>EXPOSURE BREAKDOWN</h3>
+                    <h3 className="panel-label" style={{marginBottom: "14px"}}>Where Your Money Actually Sits</h3>
                     <div style={{display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: "18px"}}>
                         {[
-                            {title: "SECTOR", data: exposure.sectors},
-                            {title: "COUNTRY", data: exposure.countries},
-                            {title: "CURRENCY", data: exposure.currencies},
+                            {title: "By Industry", data: exposure.sectors},
+                            {title: "By Country", data: exposure.countries},
+                            {title: "By Currency", data: exposure.currencies},
                         ].map((bucket) => (
                             <div key={bucket.title} className="kpi-card">
                                 <div className="market-name" style={{marginBottom: "8px"}}>{bucket.title}</div>

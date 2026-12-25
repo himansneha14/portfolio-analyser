@@ -1066,7 +1066,7 @@ def generate_briefing():
         headlines = "\n".join(f"- [{a['source']}] {a['title']}" for a in articles)
         try:
             res = chat(
-                model="dolphin3:8b",
+                model="llama3.2:latest",
                 messages=[
                     {"role": "system", "content": f"You are a Private Equity Quantitative Analyst. Write 2-3 short, original English bullet points synthesizing the key takeaways of these {kind} news items for {label}. Translate any non-English text. Do not copy or repeat the article titles."},
                     {"role": "user", "content": headlines},

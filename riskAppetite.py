@@ -14,28 +14,28 @@ def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
 def _classify_profile(score: float) -> Dict[str, str]:
     if score < 25:
         return {
-            "label": "Conservative",
-            "summary": "Capital preservation focus with low equity volatility and minimal drawdown sensitivity.",
+            "label": "Playing It Safe",
+            "summary": "Built for peace of mind. Your money barely swings and avoids big drops.",
         }
     elif score < 45:
         return {
-            "label": "Moderate",
-            "summary": "Balanced risk posture favoring diversified core funds over high-beta individual stocks.",
+            "label": "Steady & Balanced",
+            "summary": "Mostly spread across calm, broad funds instead of risky individual stocks.",
         }
     elif score < 65:
         return {
             "label": "Balanced Growth",
-            "summary": "Comfortable with standard global equity swings in pursuit of long-term compounding.",
+            "summary": "Normal ups and downs for long-term growth—nothing too crazy.",
         }
     elif score < 82:
         return {
-            "label": "Aggressive Growth",
-            "summary": "High tolerance for volatility, concentration, and deeper temporary drawdowns for higher upside.",
+            "label": "Chasing Growth",
+            "summary": "You're taking bigger swings and sharper dips in exchange for higher upside.",
         }
     else:
         return {
-            "label": "Very Aggressive",
-            "summary": "Speculative / high-conviction tilt with elevated Beta, concentration risk, and single-stock exposure.",
+            "label": "All-In / High Roller",
+            "summary": "Very bumpy ride. Heavily tilted toward a few big bets and individual stocks.",
         }
 
 
@@ -48,11 +48,11 @@ def analyze_risk_appetite() -> Dict[str, Any]:
     if not holdings:
         return {"ok": False, "error": "No portfolio holdings found."}
 
-    # 1. Concentration (Herfindahl-Hirschman Index: 0 to 10,000) & Top Holding Weight
+    # 1. Concentration ("Eggs in one basket" score) & Top Holding Weight
     weights = [float(h.get("weight_pct") or 0.0) for h in holdings]
     hhi = sum(w ** 2 for w in weights)
     top_weight = max(weights) if weights else 0.0
-    # Score 0–100: HHI of 1000 (~10 equal positions) -> low, 5000+ -> very high
+    # Score 0–100: HHI of 1000 (~10 equal positions) -> spread out, 5000+ -> heavily concentrated
     concentration_score = _clamp((hhi - 800) / (4500 - 800) * 100)
 
     # 2. Single-Stock / Non-ETF Exposure (%)
@@ -105,11 +105,11 @@ def analyze_risk_appetite() -> Dict[str, Any]:
             "hhi_concentration": round(hhi, 0),
         },
         "component_scores": {
-            "volatility": round(vol_score, 1),
-            "beta": round(beta_score, 1),
-            "drawdown": round(dd_score, 1),
-            "single_stock_tilt": round(stock_tilt_score, 1),
-            "concentration": round(concentration_score, 1),
+            "bumpiness": round(vol_score, 1),
+            "swings_vs_market": round(beta_score, 1),
+            "worst_drop": round(dd_score, 1),
+            "single_stock_bets": round(stock_tilt_score, 1),
+            "eggs_in_one_basket": round(concentration_score, 1),
         },
     }
 
