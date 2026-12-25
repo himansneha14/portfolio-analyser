@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Optional
 from fastapi import APIRouter
 from pydantic import BaseModel
@@ -13,11 +14,19 @@ class ChatRequest(BaseModel):
     history: list[dict] = []
 
 
-def _build_live_portfolio_context() -> str:
-    """Pulls live Trade Republic valuation, risk metrics, and threshold alerts."""
+def _extract_ticker(user_msg: str, explicit_ticker: Optional[str]) -> Optional[str]:
+    if explicit_ticker:
+        return explicit_ticker.strip().upper()
+    # Grab common uppercase tickers like NVDA, AAPL, SAP.DE, etc.
+    match = re.search(r"\b([A-Z]{2,5}(?:\.[A-Z]{1,2})?)\b", user_msg)
+    return match.group(1) if match else None
+
+
+def _build_live_portfolio_context(ticker: Optional[str] = None) -> str:
+    """Pulls live Trade Republic valuation, risk metrics, alerts, and XGBoost forecast."""
     context_parts = []
     try:
-        from apiBackend import get_portfolio_overview, get_threshold_alerts
+        from apiBackend import get_portfolio_overview, get_threshold_alerts, predict_stock
         ov = get_portfolio_overview()
         if ov and ov.get("holdings"):
             top_holdings = [
@@ -40,8 +49,25 @@ def _build_live_portfolio_context() -> str:
         alerts_res = get_threshold_alerts(move_threshold_pct=4.0)
         if alerts_res.get("alerts"):
             context_parts.append(f"ACTIVE ALERTS: {json.dumps(alerts_res['alerts'])}")
+
+        # Run XGBoost forecast on the selected or mentioned ticker
+        if ticker:
+            fc = predict_stock(ticker)
+            if fc.get("ok"):
+                fc_summary = {
+                    "ticker": fc["ticker"],
+                    "last_close": fc["last_close"],
+                    "horizon_days": fc["horizon_days"],
+                    "direction": fc["direction"],
+                    "confidence_pct": fc["confidence_pct"],
+                    "predicted_price": fc["predicted_price"],
+                    "predicted_return_pct": fc["predicted_return_pct"],
+                    "test_accuracy_pct": fc["test_accuracy_pct"],
+                    "indicators": fc["indicators"],
+                }
+                context_parts.append(f"XGBOOST FORECAST FOR {ticker}: {json.dumps(fc_summary)}")
     except Exception as e:
-        context_parts.append(f"(Portfolio overview unavailable: {e})")
+        context_parts.append(f"(Portfolio/forecast data unavailable: {e})")
 
     try:
         from analytics import get_risk_and_benchmark
@@ -63,8 +89,9 @@ def analyst_chat(req: ChatRequest):
     if not user_msg:
         return {"ok": False, "error": "Message cannot be empty."}
 
-    live_context = _build_live_portfolio_context()
-    ticker_note = f"\nFocus Ticker Selected by User: {req.ticker}" if req.ticker else ""
+    target_ticker = _extract_ticker(user_msg, req.ticker)
+    live_context = _build_live_portfolio_context(ticker=target_ticker)
+    ticker_note = f"\nFocus Ticker Selected by User: {target_ticker}" if target_ticker else ""
 
     system_prompt = (
         "You are an institutional Private Equity Quantitative Analyst embedded inside a live portfolio terminal. "
