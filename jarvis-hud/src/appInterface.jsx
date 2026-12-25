@@ -69,10 +69,11 @@ export default function App() {
     const [chartData, setChartData] = useState([]);
     const [chartLoading, setChartLoading] = useState(false);
 
-    // Portfolio Overview, History, Alerts & Optimizer State
+    // Portfolio Overview, History, Alerts, Risk Appetite & Optimizer State
     const [portfolioOverview, setPortfolioOverview] = useState(null);
     const [portfolioLoading, setPortfolioLoading] = useState(false);
     const [portfolioHistory, setPortfolioHistory] = useState([]);
+    const [riskAppetite, setRiskAppetite] = useState(null);
     const [alerts, setAlerts] = useState([]);
     const [analysis, setAnalysis] = useState(null);
     const [scanSuggestions, setScanSuggestions] = useState(null);
@@ -137,6 +138,13 @@ export default function App() {
         fetch(`${API}/portfolio/history`)
             .then((r) => r.json())
             .then((data) => setPortfolioHistory(data.snapshots || []))
+            .catch(() => {});
+
+        fetch(`${API}/portfolio/risk-appetite`)
+            .then((r) => r.json())
+            .then((data) => {
+                if (data.ok) setRiskAppetite(data);
+            })
             .catch(() => {});
 
         const timer = setInterval(() => loadPortfolio(false), 30000); // auto-refresh every 30s
@@ -686,6 +694,33 @@ export default function App() {
                                     </div>
                                 </div>
                             </div>
+
+                            {riskAppetite && (
+                                <div
+                                    className="kpi-card"
+                                    style={{
+                                        marginBottom: "24px",
+                                        borderLeft: "3px solid #c9a96e",
+                                    }}
+                                >
+                                    <div style={{display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px"}}>
+                                        <span className="market-name">RISK APPETITE PROFILE</span>
+                                        <span className="gold" style={{fontWeight: 700, fontSize: "1.1rem"}}>
+                                            {riskAppetite.profile} ({riskAppetite.score} / 100)
+                                        </span>
+                                    </div>
+                                    <p className="muted" style={{margin: "0 0 10px 0", fontSize: "0.82rem"}}>
+                                        {riskAppetite.summary}
+                                    </p>
+                                    <div style={{display: "flex", flexWrap: "wrap", gap: "14px", fontSize: "0.78rem"}}>
+                                        <span>1Y Vol: <strong>{riskAppetite.drivers.volatility_1y_pct}%</strong></span>
+                                        <span>Beta: <strong>{riskAppetite.drivers.beta_vs_urth}</strong></span>
+                                        <span>Max DD: <strong className="down">-{riskAppetite.drivers.max_drawdown_1y_pct}%</strong></span>
+                                        <span>Single-Stock Tilt: <strong>{riskAppetite.drivers.single_stock_exposure_pct}%</strong></span>
+                                        <span>Top Holding: <strong>{riskAppetite.drivers.top_holding_weight_pct}%</strong></span>
+                                    </div>
+                                </div>
+                            )}
 
                             {portfolioHistory.length > 0 && (
                                 <div style={{width: "100%", height: "220px", marginBottom: "28px"}}>
