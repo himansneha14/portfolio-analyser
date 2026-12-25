@@ -22,6 +22,8 @@ from chatBot import router as chatbot_router
 from bonds import router as bonds_router
 from india import router as india_router
 from analytics import router as analytics_router
+from riskAppetite import router as risk_appetite_router
+
 
 
 class TradeOrderRequest(BaseModel):
@@ -53,6 +55,8 @@ app.include_router(chatbot_router)
 app.include_router(bonds_router)
 app.include_router(india_router)
 app.include_router(analytics_router)
+
+app.include_router(risk_appetite_router)
 
 # Always lock files to the exact same folder as apiBackend.py
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
