@@ -90,7 +90,7 @@ def analyst_chat(req: ChatRequest):
 
     try:
         res = chat(
-            model="llama3.2",
+            model="dolphin3:8b",
             messages=messages,
             options={"temperature": 0.25, "num_ctx": 4096, "num_predict": 450},
         )
