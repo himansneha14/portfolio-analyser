@@ -1,9 +1,3 @@
-import re
-from typing import List, Dict, Any
-from fastapi import APIRouter
-from pydantic import BaseModel
-from ollama import chat
-
 import json
 from typing import Optional
 from fastapi import APIRouter
@@ -20,7 +14,7 @@ class ChatRequest(BaseModel):
 
 
 def _build_live_portfolio_context() -> str:
-    """Pulls live Trade Republic valuation, risk metrics, and threshold alerts for llama3.2."""
+    """Pulls live Trade Republic valuation, risk metrics, and threshold alerts."""
     context_parts = []
     try:
         from apiBackend import get_portfolio_overview, get_threshold_alerts
@@ -63,6 +57,7 @@ def _build_live_portfolio_context() -> str:
 
 
 @router.post("/chat")
+@router.post("/chat/ask")
 def analyst_chat(req: ChatRequest):
     user_msg = req.message.strip()
     if not user_msg:
@@ -94,7 +89,16 @@ def analyst_chat(req: ChatRequest):
             messages=messages,
             options={"temperature": 0.25, "num_ctx": 4096, "num_predict": 450},
         )
-        reply = (res.message.content or "").strip()
-        return {"ok": True, "reply": reply}
+        # Compatible with both ollama object and dict response formats
+        if hasattr(res, "message") and res.message is not None:
+            reply = (res.message.content or "").strip()
+        else:
+            reply = (res.get("message", {}).get("content", "")).strip()
+
+        if not reply:
+            return {"ok": False, "error": "Model returned an empty response."}
+
+        return {"ok": True, "reply": reply, "response": reply}
     except Exception as e:
+        print(f"[CHAT ERROR] {e}")
         return {"ok": False, "error": f"Ollama chat error: {e}"}
