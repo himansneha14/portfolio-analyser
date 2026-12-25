@@ -15,9 +15,10 @@ import {
     CartesianGrid,
 } from "recharts";
 import AnalystChat from "./analystChat.jsx";
-import RiskAnalytics from "./RiskAnalytics.jsx";
+import RiskAnalytics from "./riskAnalytics.jsx";
 import ForecasterBacktest from "./ForecasterBacktest.jsx";
 import "./appInterface.css";
+import "./premium.css";
 
 const API = "http://localhost:8000/api";
 const PIE_COLORS = ["#c9a96e", "#5b7c99", "#34d399", "#8c9bb0", "#a78bfa", "#d97757", "#64748b", "#e5c994"];
@@ -306,8 +307,8 @@ export default function App() {
                 <div className="jarvis-brand">
                     <div className={`arc-reactor ${loading ? "spinning" : ""}`}/>
                     <div>
-                        <h1>PRIVATE EQUITY // PORTFOLIO TERMINAL</h1>
-                        <p className="subtitle">INSTITUTIONAL ANALYTICS • LOCAL INTELLIGENCE • LIVE MARKET FEED</p>
+                        <h1>Portfolio Analyser</h1>
+                        <p className="subtitle">Your holdings, risk and market news in one place</p>
                     </div>
                 </div>
 
